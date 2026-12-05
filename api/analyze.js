@@ -4,7 +4,7 @@
  * oculta en el servidor e incluye límite básico anti-abuso por IP.
  *
  * Variable de entorno requerida en Vercel:
- *   GEMINI_API_KEY = tu clave de Google AI Studio (AIza...) o Vertex AI Express (AQ....)
+ *   GEMINI_API_KEY = tu clave de Google AI Studio (AIza... o AQ....) o Vertex AI Express (AQ....)
  */
 
 // Límite simple en memoria por instancia activa: máximo 6 análisis cada 10 minutos por IP
@@ -46,12 +46,25 @@ function checkRateLimit(ip) {
   return { allowed: true };
 }
 
-function buildUpstreamUrl(rawKey) {
-  const key = String(rawKey || '').trim();
-  if (key.startsWith('AQ.')) {
-    return `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`;
+/**
+ * Construye la lista ordenada de endpoints compatibles.
+ * Como Google emite claves AQ. tanto para Google AI Studio como para Vertex AI Express,
+ * probamos siempre primero el endpoint nativo de Gemini API y, si devuelve 401/403 con
+ * una clave AQ., reintentamos automáticamente en Vertex AI Express.
+ */
+function buildCandidateUrls(rawKey) {
+  const key = encodeURIComponent(String(rawKey || '').trim());
+  const urls = [
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`
+  ];
+
+  if (String(rawKey || '').trim().startsWith('AQ.')) {
+    urls.push(
+      `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${key}`
+    );
   }
-  return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`;
+
+  return urls;
 }
 
 async function fetchUpstreamWithRetry(url, payload, maxRetries = 2) {
@@ -81,6 +94,20 @@ async function fetchUpstreamWithRetry(url, payload, maxRetries = 2) {
   }
 }
 
+function extractSafeErrorReason(errText) {
+  try {
+    const parsed = JSON.parse(errText);
+    const err = parsed?.error || {};
+    const status = err.status || '';
+    const detailReason = Array.isArray(err.details)
+      ? err.details.find((d) => d && d.reason)?.reason
+      : '';
+    return detailReason || status || '';
+  } catch (e) {
+    return '';
+  }
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('X-SoundSoul-API', '1');
@@ -97,7 +124,10 @@ module.exports = async function handler(req, res) {
   }
 
   // 1. Verificar que exista la clave secreta en las variables de entorno de Vercel
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (process.env.GEMINI_API_KEY || '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
+
   if (!apiKey) {
     res.status(500).json({
       backend: true,
@@ -141,32 +171,47 @@ module.exports = async function handler(req, res) {
   };
 
   try {
-    const upstreamUrl = buildUpstreamUrl(apiKey);
-    const result = await fetchUpstreamWithRetry(upstreamUrl, sanitizedPayload);
+    const candidateUrls = buildCandidateUrls(apiKey);
+    let lastResult = null;
 
-    if (!result.ok) {
-      if (result.status === 429) {
-        res.status(429).json({
-          backend: true,
-          error: 'El servicio está recibiendo muchas consultas en este momento. Intentá nuevamente en unos segundos.'
-        });
+    for (let i = 0; i < candidateUrls.length; i++) {
+      const result = await fetchUpstreamWithRetry(candidateUrls[i], sanitizedPayload);
+      lastResult = result;
+
+      if (result.ok) {
+        res.status(200).json(result.data);
         return;
       }
-      if (result.status === 401 || result.status === 403) {
-        res.status(500).json({
-          backend: true,
-          error: 'La clave configurada en GEMINI_API_KEY fue rechazada. Revisá que esté activa en Vercel.'
-        });
-        return;
+
+      // Si el primer endpoint devolvió 401/403 y hay un segundo endpoint candidato, probamos el siguiente
+      const canFallback =
+        (result.status === 401 || result.status === 403) && i < candidateUrls.length - 1;
+      if (!canFallback) {
+        break;
       }
-      res.status(502).json({
+    }
+
+    if (lastResult?.status === 429) {
+      res.status(429).json({
         backend: true,
-        error: 'El motor de análisis devolvió un error temporal. Probá nuevamente en unos segundos.'
+        error: 'El servicio está recibiendo muchas consultas en este momento. Intentá nuevamente en unos segundos.'
       });
       return;
     }
 
-    res.status(200).json(result.data);
+    if (lastResult?.status === 401 || lastResult?.status === 403) {
+      const reason = extractSafeErrorReason(lastResult.errText);
+      res.status(500).json({
+        backend: true,
+        error: `La clave configurada en GEMINI_API_KEY fue rechazada (${lastResult.status}${reason ? ': ' + reason : ''}). Revisá que esté activa o generá una clave nueva en Google AI Studio.`
+      });
+      return;
+    }
+
+    res.status(502).json({
+      backend: true,
+      error: 'El motor de análisis devolvió un error temporal. Probá nuevamente en unos segundos.'
+    });
   } catch (error) {
     res.status(500).json({
       backend: true,
