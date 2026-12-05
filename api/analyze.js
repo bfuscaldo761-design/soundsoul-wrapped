@@ -1,16 +1,25 @@
 /**
  * Vercel Serverless Function: /api/analyze
  * Proxy seguro para el análisis psicomusicológico que mantiene tu GEMINI_API_KEY
- * oculta en el servidor e incluye límite básico anti-abuso por IP.
+ * oculta en el servidor, usa el encabezado oficial x-goog-api-key y aplica un
+ * límite básico anti-abuso por IP.
  *
  * Variable de entorno requerida en Vercel:
- *   GEMINI_API_KEY = tu clave de Google AI Studio (AIza... o AQ....) o Vertex AI Express (AQ....)
+ *   GEMINI_API_KEY = tu clave de Google AI Studio (formato AQ.... o AIza...)
  */
 
 // Límite simple en memoria por instancia activa: máximo 6 análisis cada 10 minutos por IP
 const RATE_LIMIT_MAX = 6;
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const rateLimitStore = new Map();
+
+// Modelos gratuitos vigentes en Google AI Studio (en orden de prioridad)
+const MODEL_CANDIDATES = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite'
+];
 
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
@@ -47,34 +56,35 @@ function checkRateLimit(ip) {
 }
 
 /**
- * Construye la lista ordenada de endpoints compatibles.
- * Como Google emite claves AQ. tanto para Google AI Studio como para Vertex AI Express,
- * probamos siempre primero el endpoint nativo de Gemini API y, si devuelve 401/403 con
- * una clave AQ., reintentamos automáticamente en Vertex AI Express.
+ * Limpia generationConfig eliminando parámetros de muestreo deprecados
+ * (temperature, topP, topK) en los modelos Gemini 3.5+ / 3.8+, preservando
+ * la salida JSON estructurada.
  */
-function buildCandidateUrls(rawKey) {
-  const key = encodeURIComponent(String(rawKey || '').trim());
-  const urls = [
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`
-  ];
-
-  if (String(rawKey || '').trim().startsWith('AQ.')) {
-    urls.push(
-      `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${key}`
-    );
-  }
-
-  return urls;
+function sanitizeGenerationConfig(rawConfig) {
+  if (!rawConfig || typeof rawConfig !== 'object') return undefined;
+  const clean = {};
+  if (rawConfig.responseMimeType) clean.responseMimeType = rawConfig.responseMimeType;
+  if (rawConfig.responseSchema) clean.responseSchema = rawConfig.responseSchema;
+  if (typeof rawConfig.maxOutputTokens === 'number') clean.maxOutputTokens = rawConfig.maxOutputTokens;
+  return Object.keys(clean).length > 0 ? clean : undefined;
 }
 
-async function fetchUpstreamWithRetry(url, payload, maxRetries = 2) {
+/**
+ * Realiza la solicitud al endpoint nativo de Google AI Studio usando el
+ * encabezado oficial x-goog-api-key (recomendado para claves AQ. y AIza).
+ */
+async function callGeminiModel(model, apiKey, payload, maxRetries = 2) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let attempt = 0;
   let delay = 900;
 
   while (attempt <= maxRetries) {
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
       body: JSON.stringify(payload)
     });
 
@@ -94,7 +104,11 @@ async function fetchUpstreamWithRetry(url, payload, maxRetries = 2) {
   }
 }
 
-function extractSafeErrorReason(errText) {
+/**
+ * Extrae el motivo real devuelto por Google AI Studio de forma segura
+ * (sin exponer nunca la clave).
+ */
+function extractSafeGoogleError(errText, apiKey) {
   try {
     const parsed = JSON.parse(errText);
     const err = parsed?.error || {};
@@ -102,9 +116,19 @@ function extractSafeErrorReason(errText) {
     const detailReason = Array.isArray(err.details)
       ? err.details.find((d) => d && d.reason)?.reason
       : '';
-    return detailReason || status || '';
+    let message = String(err.message || '').trim();
+    if (apiKey && message.includes(apiKey)) {
+      message = message.replaceAll(apiKey, '[REDACTED]');
+    }
+    if (message.length > 180) {
+      message = `${message.slice(0, 177)}...`;
+    }
+    return {
+      code: detailReason || status || '',
+      message
+    };
   } catch (e) {
-    return '';
+    return { code: '', message: '' };
   }
 }
 
@@ -163,19 +187,23 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  // Reenviar únicamente los campos válidos esperados por el modelo
+  // Reenviar únicamente los campos válidos esperados por los modelos actuales
   const sanitizedPayload = {
     contents: body.contents,
-    systemInstruction: body.systemInstruction,
-    generationConfig: body.generationConfig
+    systemInstruction: body.systemInstruction
   };
 
+  const cleanGenConfig = sanitizeGenerationConfig(body.generationConfig);
+  if (cleanGenConfig) {
+    sanitizedPayload.generationConfig = cleanGenConfig;
+  }
+
   try {
-    const candidateUrls = buildCandidateUrls(apiKey);
     let lastResult = null;
 
-    for (let i = 0; i < candidateUrls.length; i++) {
-      const result = await fetchUpstreamWithRetry(candidateUrls[i], sanitizedPayload);
+    for (let i = 0; i < MODEL_CANDIDATES.length; i++) {
+      const model = MODEL_CANDIDATES[i];
+      const result = await callGeminiModel(model, apiKey, sanitizedPayload);
       lastResult = result;
 
       if (result.ok) {
@@ -183,10 +211,12 @@ module.exports = async function handler(req, res) {
         return;
       }
 
-      // Si el primer endpoint devolvió 401/403 y hay un segundo endpoint candidato, probamos el siguiente
-      const canFallback =
-        (result.status === 401 || result.status === 403) && i < candidateUrls.length - 1;
-      if (!canFallback) {
+      // Si el modelo actual no está disponible o está saturado, probar el siguiente modelo gratuito
+      const shouldTryNextModel =
+        (result.status === 404 || result.status === 429 || result.status >= 500) &&
+        i < MODEL_CANDIDATES.length - 1;
+
+      if (!shouldTryNextModel) {
         break;
       }
     }
@@ -199,18 +229,19 @@ module.exports = async function handler(req, res) {
       return;
     }
 
+    const detail = extractSafeGoogleError(lastResult?.errText || '', apiKey);
+
     if (lastResult?.status === 401 || lastResult?.status === 403) {
-      const reason = extractSafeErrorReason(lastResult.errText);
       res.status(500).json({
         backend: true,
-        error: `La clave configurada en GEMINI_API_KEY fue rechazada (${lastResult.status}${reason ? ': ' + reason : ''}). Revisá que esté activa o generá una clave nueva en Google AI Studio.`
+        error: `Google rechazó la clave (${lastResult.status}${detail.code ? ': ' + detail.code : ''})${detail.message ? ' — ' + detail.message : ''}`
       });
       return;
     }
 
     res.status(502).json({
       backend: true,
-      error: 'El motor de análisis devolvió un error temporal. Probá nuevamente en unos segundos.'
+      error: `Error del motor (${lastResult?.status || '502'}${detail.code ? ': ' + detail.code : ''})${detail.message ? ' — ' + detail.message : ''}`
     });
   } catch (error) {
     res.status(500).json({
