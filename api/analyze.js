@@ -13,13 +13,11 @@ const RATE_LIMIT_MAX = 6;
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const rateLimitStore = new Map();
 
-// Modelos gratuitos vigentes en Google AI Studio (en orden de prioridad)
+// Modelos gratuitos vigentes en Google AI Studio (en orden de prioridad y velocidad)
 const MODEL_CANDIDATES = [
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
-  'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite'
+  'gemini-3.5-flash'
 ];
 
 function getClientIp(req) {
@@ -66,42 +64,44 @@ function sanitizeGenerationConfig(rawConfig) {
   const clean = {};
   if (rawConfig.responseMimeType) clean.responseMimeType = rawConfig.responseMimeType;
   if (rawConfig.responseSchema) clean.responseSchema = rawConfig.responseSchema;
-  if (typeof rawConfig.maxOutputTokens === 'number') clean.maxOutputTokens = rawConfig.maxOutputTokens;
+  clean.maxOutputTokens = typeof rawConfig.maxOutputTokens === 'number' ? rawConfig.maxOutputTokens : 8192;
   return Object.keys(clean).length > 0 ? clean : undefined;
 }
 
 /**
  * Realiza la solicitud al endpoint nativo de Google AI Studio usando el
- * encabezado oficial x-goog-api-key (recomendado para claves AQ. y AIza).
+ * encabezado oficial x-goog-api-key con timeout corto para evitar el límite
+ * de 10s de Vercel Hobby.
  */
-async function callGeminiModel(model, apiKey, payload, maxRetries = 2) {
+async function callGeminiModel(model, apiKey, payload, timeoutMs = 6500) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  let attempt = 0;
-  let delay = 900;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  while (attempt <= maxRetries) {
+  try {
     const response = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: controller.signal
     });
 
     if (response.ok) {
       return { ok: true, status: response.status, data: await response.json() };
     }
 
-    if ((response.status === 429 || response.status >= 500) && attempt < maxRetries) {
-      await new Promise((r) => setTimeout(r, delay));
-      delay *= 2;
-      attempt++;
-      continue;
-    }
-
     const errText = await response.text().catch(() => '');
     return { ok: false, status: response.status, errText };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { ok: false, status: 504, errText: '{"error":{"message":"Tiempo de espera agotado en el modelo"}}' };
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -212,9 +212,9 @@ module.exports = async function handler(req, res) {
         return;
       }
 
-      // Si el modelo actual no está disponible o está saturado, probar el siguiente modelo gratuito
+      // Si el modelo actual no está disponible, tardó demasiado o está saturado, probar el siguiente modelo gratuito
       const shouldTryNextModel =
-        (result.status === 404 || result.status === 429 || result.status >= 500) &&
+        (result.status === 404 || result.status === 429 || result.status === 504 || result.status >= 500) &&
         i < MODEL_CANDIDATES.length - 1;
 
       if (!shouldTryNextModel) {
