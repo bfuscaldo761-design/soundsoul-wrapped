@@ -70,10 +70,9 @@ function sanitizeGenerationConfig(rawConfig) {
 
 /**
  * Realiza la solicitud al endpoint nativo de Google AI Studio usando el
- * encabezado oficial x-goog-api-key con timeout corto para evitar el límite
- * de 10s de Vercel Hobby.
+ * encabezado oficial x-goog-api-key con timeout ajustado al límite de Vercel.
  */
-async function callGeminiModel(model, apiKey, payload, timeoutMs = 6500) {
+async function callGeminiModel(model, apiKey, payload, timeoutMs = 9200) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
