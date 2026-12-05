@@ -15,6 +15,7 @@ const rateLimitStore = new Map();
 
 // Modelos gratuitos vigentes en Google AI Studio (en orden de prioridad)
 const MODEL_CANDIDATES = [
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
