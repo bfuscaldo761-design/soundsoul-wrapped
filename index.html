@@ -2304,9 +2304,14 @@ Paso 2: Si leíste canciones reales con certeza, completá el estudio psicomusic
 
         } catch (error) {
           stopLoadingAnimation();
+          const detailedMsg =
+            error?.userMessage ||
+            (error?.message && error.message.trim().length > 0
+              ? `Detalle del motor: ${error.message.trim()}`
+              : 'Ocurrió un inconveniente temporal al procesar tu playlist. Verificá tu conexión e intentá nuevamente en unos segundos.');
           showInputError(
             'No pudimos completar el estudio',
-            error?.userMessage || 'Ocurrió un inconveniente temporal al procesar tu playlist. Verificá tu conexión e intentá nuevamente en unos segundos.'
+            detailedMsg
           );
         }
       }
